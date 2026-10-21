@@ -18,6 +18,53 @@ class OfflineKnowledgeDatabase {
   // instance. Android SQLite builds can open the database but omit FTS5.
   bool? _fts5Available;
 
+  // Conversation scaffolding is not evidence-bearing. Keeping it in a
+  // portable LIKE query lets generic first-aid chunks crowd out the actual
+  // hiking concept on Android SQLite builds without FTS5.
+  static const _retrievalStopWords = <String>{
+    'what',
+    'should',
+    'would',
+    'someone',
+    'while',
+    'hiking',
+    'hiker',
+    'hikers',
+    'just',
+    'friend',
+    'please',
+    'bro',
+    'dude',
+    'got',
+    'get',
+    'getting',
+    'tell',
+    'help',
+    'can',
+    'could',
+    'how',
+    'when',
+    'where',
+    'why',
+    'who',
+    'advice',
+    'doing',
+    'done',
+    'does',
+    'like',
+    'much',
+    'many',
+    'very',
+    'really',
+    'also',
+    'some',
+    'any',
+    'from',
+    'with',
+    'about',
+    'into',
+  };
+
   // ------------------------------------------------------------
   // DATABASE INSTANCE
   // ------------------------------------------------------------
@@ -42,23 +89,38 @@ class OfflineKnowledgeDatabase {
 
     final file = File(databasePath);
 
-    // Copy the bundled SQLite database into the application's
-    // database directory the first time it is used.
-    if (!await file.exists()) {
+    // Keep the installed copy in sync with the asset.  Earlier builds copied
+    // this file only once, so retrieval fixes in a new APK could silently keep
+    // using an old index until the app data was cleared.
+    final asset = await rootBundle.load(_assetPath);
+    final bytes = asset.buffer.asUint8List(
+      asset.offsetInBytes,
+      asset.lengthInBytes,
+    );
+    if (!await file.exists() || !await _matchesBundledAsset(file, bytes)) {
       await Directory(p.dirname(databasePath)).create(recursive: true);
-
-      final data = await rootBundle.load(_assetPath);
-
-      final bytes = data.buffer.asUint8List(
-        data.offsetInBytes,
-        data.lengthInBytes,
-      );
-
       await file.writeAsBytes(bytes, flush: true);
     }
 
     // Knowledge database is read-only.
     return openDatabase(databasePath, readOnly: true);
+  }
+
+  Future<bool> _matchesBundledAsset(File file, List<int> assetBytes) async {
+    if (await file.length() != assetBytes.length) return false;
+    // A compact deterministic fingerprint avoids adding a crypto dependency
+    // while detecting same-length database/index revisions.
+    var installedHash = 0x811c9dc5;
+    var assetHash = 0x811c9dc5;
+    await for (final block in file.openRead()) {
+      for (final byte in block) {
+        installedHash = (installedHash ^ byte) * 0x01000193 & 0xffffffff;
+      }
+    }
+    for (final byte in assetBytes) {
+      assetHash = (assetHash ^ byte) * 0x01000193 & 0xffffffff;
+    }
+    return installedHash == assetHash;
   }
 
   // ------------------------------------------------------------
@@ -144,32 +206,81 @@ class OfflineKnowledgeDatabase {
     List<RagRetrievalResult> results,
     String question,
   ) {
-    final asksForAction = RegExp(
-      r'\b(what\s+(should|can)\s+(i|we)\s+do|what\s+to\s+do|help\s+me)\b',
-      caseSensitive: false,
-    ).hasMatch(question);
-    if (!asksForAction) return results;
+    if (results.isEmpty) return results;
+
+    final queryWords = _normalizeQueryWords(question);
+    final expandedWords = _expandQueryWords(queryWords);
 
     final ranked = results.toList()
-      ..sort(
-        (left, right) => _actionScore(right).compareTo(_actionScore(left)),
-      );
+      ..sort((left, right) {
+        final pRight = _portableScore(right, expandedWords);
+        final pLeft = _portableScore(left, expandedWords);
+        final aRight = _actionScore(right);
+        final aLeft = _actionScore(left);
+
+        final totalRight = (pRight * 2) + aRight;
+        final totalLeft = (pLeft * 2) + aLeft;
+
+        final scoreDiff = totalRight.compareTo(totalLeft);
+        if (scoreDiff != 0) return scoreDiff;
+
+        final sourceComparison = left.sourceId.compareTo(right.sourceId);
+        if (sourceComparison != 0) return sourceComparison;
+
+        return left.sourceChunkIndex.compareTo(right.sourceChunkIndex);
+      });
     return ranked;
   }
 
   int _actionScore(RagRetrievalResult result) {
-    final text = '${result.title} ${result.content}'.toLowerCase();
-    const signals = [
-      'first aid',
-      'what to do',
-      'immediate',
+    final content = result.content.toLowerCase();
+    const primarySignals = [
       'keep still',
       'avoid moving',
       'do not',
-      'call',
+      'stop and breath',
+      'stay put',
+      'retrace',
+      'hug-a-tree',
+      'price therapy',
+      'protect',
+      'rest',
+      'ice',
+      'compression',
+      'elevate',
+      'splint',
+      'bandage',
+      'immobilis',
+      'immobiliz',
+      'wash gently',
+      'soap and water',
+      'take the victim',
+      'hospital',
+      'whistle',
+      'signal',
+      'paracetamol',
+      'urgent advice',
+      'treatment',
+      'how to treat',
+      'recovery',
+      'immediate',
+      'what to do',
+      'first aid',
     ];
-    return signals.where(text.contains).length;
+    var score = 0;
+    for (final signal in primarySignals) {
+      if (content.contains(signal)) score += 2;
+    }
+    if (result.title.toLowerCase().contains('first aid') && score > 0) {
+      score += 1;
+    }
+    return score;
   }
+
+  int actionScore(RagRetrievalResult result) => _actionScore(result);
+  int portableScore(RagRetrievalResult result, List<String> words) => _portableScore(result, words);
+  List<String> normalizeQueryWordsForTest(String q) => _normalizeQueryWords(q);
+  List<String> expandQueryWordsForTest(List<String> w) => _expandQueryWords(w);
 
   /// Broad offline evidence retrieval used only for category routing. It uses
   /// the same FTS5 capability detection and Android portable fallback as the
@@ -180,6 +291,7 @@ class OfflineKnowledgeDatabase {
   }) async {
     final queryWords = _normalizeQueryWords(question);
     if (queryWords.isEmpty) return [];
+    final expandedWords = _expandQueryWords(queryWords);
     final db = await database;
 
     if (_fts5Available != false) {
@@ -195,7 +307,7 @@ class OfflineKnowledgeDatabase {
           ORDER BY bm25(knowledge_chunks_fts)
           LIMIT ?
           ''',
-          [_buildFtsQuery(queryWords), limit],
+          [_buildFtsQuery(expandedWords), limit],
         );
         _fts5Available = true;
         return rows.map(RagRetrievalResult.fromMap).toList();
@@ -206,11 +318,11 @@ class OfflineKnowledgeDatabase {
     }
 
     final conditions = List.filled(
-      queryWords.length,
+      expandedWords.length,
       'LOWER(kc.content) LIKE ? OR LOWER(d.title) LIKE ?',
     ).join(' OR ');
     final args = <Object?>[];
-    for (final word in queryWords) {
+    for (final word in expandedWords) {
       args
         ..add('%$word%')
         ..add('%$word%');
@@ -225,8 +337,8 @@ class OfflineKnowledgeDatabase {
       ..sort(
         (a, b) => _portableScore(
           b,
-          queryWords,
-        ).compareTo(_portableScore(a, queryWords)),
+          expandedWords,
+        ).compareTo(_portableScore(a, expandedWords)),
       );
     return results.take(limit).toList();
   }
@@ -237,7 +349,8 @@ class OfflineKnowledgeDatabase {
     required String category,
     required int limit,
   }) async {
-    final ftsQuery = _buildFtsQuery(queryWords);
+    final expandedWords = _expandQueryWords(queryWords);
+    final ftsQuery = _buildFtsQuery(expandedWords);
 
     final rows = await db.rawQuery(
       '''
@@ -272,8 +385,9 @@ class OfflineKnowledgeDatabase {
     required String category,
     required int limit,
   }) async {
+    final expandedWords = _expandQueryWords(queryWords);
     final wordConditions = List.filled(
-      queryWords.length,
+      expandedWords.length,
       'LOWER(kc.content) LIKE ?',
     ).join(' OR ');
 
@@ -294,7 +408,7 @@ class OfflineKnowledgeDatabase {
       WHERE kc.categories LIKE ?
         AND ($wordConditions)
       ''',
-      ['%$category%', ...queryWords.map((word) => '%$word%')],
+      ['%$category%', ...expandedWords.map((word) => '%$word%')],
     );
 
     final candidates = rows.map(RagRetrievalResult.fromMap).toList();
@@ -302,8 +416,8 @@ class OfflineKnowledgeDatabase {
     candidates.sort((left, right) {
       final scoreComparison = _portableScore(
         right,
-        queryWords,
-      ).compareTo(_portableScore(left, queryWords));
+        expandedWords,
+      ).compareTo(_portableScore(left, expandedWords));
 
       if (scoreComparison != 0) {
         return scoreComparison;
@@ -325,34 +439,42 @@ class OfflineKnowledgeDatabase {
     final title = result.title.toLowerCase();
     final content = result.content.toLowerCase();
     var score = 0;
+    var distinctMatches = 0;
 
     for (final word in queryWords) {
+      var wordMatched = false;
       if (title.contains(word)) {
         score += 4;
+        wordMatched = true;
       }
 
       final firstMatch = content.indexOf(word);
 
-      if (firstMatch == -1) {
-        continue;
+      if (firstMatch != -1) {
+        score += 2;
+        wordMatched = true;
+        var nextStart = firstMatch + word.length;
+        var count = 0;
+
+        while (nextStart <= content.length - word.length && count < 4) {
+          final nextMatch = content.indexOf(word, nextStart);
+
+          if (nextMatch == -1) {
+            break;
+          }
+
+          score += 1;
+          count++;
+          nextStart = nextMatch + word.length;
+        }
       }
 
-      score += 2;
-      var nextStart = firstMatch + word.length;
-
-      while (nextStart <= content.length - word.length) {
-        final nextMatch = content.indexOf(word, nextStart);
-
-        if (nextMatch == -1) {
-          break;
-        }
-
-        score += 1;
-        nextStart = nextMatch + word.length;
+      if (wordMatched) {
+        distinctMatches++;
       }
     }
 
-    return score;
+    return score + (distinctMatches * 3);
   }
 
   // ------------------------------------------------------------
@@ -422,7 +544,9 @@ class OfflineKnowledgeDatabase {
         .replaceAll(RegExp(r'[^a-z0-9\s-]'), ' ')
         .split(RegExp(r'\s+'))
         .map((word) => word.trim())
-        .where((word) => word.length >= 3);
+        .where(
+          (word) => word.length >= 3 && !_retrievalStopWords.contains(word),
+        );
 
     final uniqueWords = <String>[];
     final seenWords = <String>{};
@@ -434,6 +558,106 @@ class OfflineKnowledgeDatabase {
     }
 
     return uniqueWords;
+  }
+
+  List<String> _expandQueryWords(List<String> words) {
+    final expanded = <String>[...words];
+    final seen = words.toSet();
+
+    void addWord(String w) {
+      if (seen.add(w)) {
+        expanded.add(w);
+      }
+    }
+
+    for (final word in words) {
+      switch (word) {
+        case 'bite':
+          addWord('bitten');
+          addWord('biting');
+          addWord('bites');
+          break;
+        case 'bitten':
+          addWord('bite');
+          addWord('biting');
+          break;
+        case 'snake':
+          addWord('snakes');
+          break;
+        case 'twist':
+        case 'twisted':
+          addWord('twist');
+          addWord('twisted');
+          addWord('twisting');
+          addWord('sprain');
+          addWord('sprained');
+          break;
+        case 'sprain':
+        case 'sprained':
+          addWord('sprain');
+          addWord('sprains');
+          addWord('sprained');
+          break;
+        case 'lost':
+          addWord('lose');
+          addWord('losing');
+          break;
+        case 'broken':
+        case 'broke':
+          addWord('break');
+          addWord('fracture');
+          addWord('fractured');
+          break;
+        case 'bleed':
+        case 'bleeding':
+          addWord('bleed');
+          addWord('bleeding');
+          addWord('blood');
+          break;
+        case 'burn':
+        case 'burned':
+          addWord('burns');
+          addWord('burning');
+          addWord('scald');
+          break;
+        case 'cold':
+          addWord('freezing');
+          addWord('hypothermia');
+          addWord('shivering');
+          break;
+        case 'hot':
+          addWord('heat');
+          addWord('heatstroke');
+          addWord('exhaustion');
+          break;
+        case 'sting':
+        case 'stung':
+          addWord('sting');
+          addWord('stung');
+          addWord('stings');
+          break;
+        case 'altitude':
+          addWord('altitude');
+          addWord('mountain');
+          addWord('ams');
+          break;
+        case 'blister':
+        case 'blisters':
+          addWord('blister');
+          addWord('blisters');
+          addWord('friction');
+          break;
+        case 'river':
+        case 'stream':
+          addWord('river');
+          addWord('stream');
+          addWord('crossing');
+          addWord('water');
+          break;
+      }
+    }
+
+    return expanded;
   }
 
   String _buildFtsQuery(List<String> words) {

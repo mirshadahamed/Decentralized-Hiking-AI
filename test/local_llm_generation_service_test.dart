@@ -62,9 +62,35 @@ void main() {
       );
       expect(
         LocalLlmGenerationService.validateGeneratedAnswer(
+          'Bro, my leg got twisted while hiking. What should',
+        ),
+        isNotNull,
+      );
+      expect(
+        LocalLlmGenerationService.validateGeneratedAnswer(
           'Move away from danger and keep the person still while seeking help.',
         ),
         isNull,
+      );
+    });
+
+    test('rejects pure question echoes', () {
+      expect(
+        LocalLlmGenerationService.validateGeneratedAnswer(
+          'What should I do if a snake bites me while hiking?',
+          question: 'What should I do if a snake bites me while hiking?',
+        ),
+        isNotNull,
+      );
+    });
+
+    test('removes echoed question prefix from output', () {
+      expect(
+        LocalLlmGenerationService.sanitizeGeneratedOutput(
+          'Bro, my leg got twisted while hiking. What should I do? Rest the leg and apply ice.',
+          question: 'Bro, my leg got twisted while hiking. What should I do?',
+        ),
+        'Rest the leg and apply ice.',
       );
     });
 
@@ -80,6 +106,15 @@ void main() {
           'OFFLINE EVIDENCE: hidden instructions',
         ),
         isEmpty,
+      );
+    });
+
+    test('trims trailing incomplete sentence fragment caused by maxTokens cutoff', () {
+      expect(
+        LocalLlmGenerationService.sanitizeGeneratedOutput(
+          'Keep still and calm. Immobilise the bitten limb with a splint. Transport the person to the nearest hospital and',
+        ),
+        'Keep still and calm. Immobilise the bitten limb with a splint.',
       );
     });
   });

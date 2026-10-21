@@ -58,7 +58,10 @@ class _HikingAssistantBootstrapState extends State<_HikingAssistantBootstrap> {
 
   Future<void> _initialize() async {
     final database = OfflineKnowledgeDatabase();
-    final localLlm = LocalLlmGenerationService(modelPath: _modelPath);
+    final localLlm = LocalLlmGenerationService(
+      modelPath: _modelPath,
+      maxTokens: 72,
+    );
     _database = database;
     _localLlm = localLlm;
 

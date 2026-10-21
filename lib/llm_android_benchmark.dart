@@ -172,6 +172,10 @@ class _BenchmarkPageState extends State<_BenchmarkPage> {
     final stopwatch = Stopwatch()..start();
 
     try {
+      // Clear the KV cache so repeated benchmark runs don't overflow the
+      // context window and crash the native llama.cpp layer.
+      await controller.clearContext();
+
       await for (final token in controller.generate(
         prompt: 'Give three short safety tips for a hiker.',
         maxTokens: 80,

@@ -36,13 +36,13 @@ class HybridRagService {
       return prepare(question: question, category: 'sri_lanka_emergency');
     }
 
+    final seedLimit = route.categories.length == 1 ? 4 : 2;
     final retrievedByCategory = await Future.wait(
       route.categories.map(
         (category) => database.retrieve(
           question: question,
           category: category,
-          // Multi-category routing keeps the total seed set mobile-friendly.
-          limit: 2,
+          limit: seedLimit,
         ),
       ),
     );
@@ -91,7 +91,7 @@ class HybridRagService {
     final boundedContext = await contextBuilder.buildBoundedContext(
       seedResults: seeds,
       neighborDistance: 1,
-      maxWords: 1200,
+      maxWords: 400,
     );
 
     if (boundedContext.contextResults.isEmpty) {
@@ -190,6 +190,7 @@ class HybridRagService {
     if (generator == null) {
       return _groundedGenerationFallback(
         sources: _uniqueSources(sanitizedChunks),
+        sanitizedChunks: sanitizedChunks,
       );
     }
 
@@ -202,6 +203,7 @@ class HybridRagService {
       if (!generation.success || generation.answer.trim().isEmpty) {
         return _groundedGenerationFallback(
           sources: _uniqueSources(sanitizedChunks),
+          sanitizedChunks: sanitizedChunks,
         );
       }
 
@@ -215,22 +217,82 @@ class HybridRagService {
     } catch (_) {
       return _groundedGenerationFallback(
         sources: _uniqueSources(sanitizedChunks),
+        sanitizedChunks: sanitizedChunks,
       );
     }
   }
 
   RagResponse _groundedGenerationFallback({
     required List<RagRetrievalResult> sources,
+    List<RagRetrievalResult> sanitizedChunks = const [],
   }) {
+    final extracted = _extractActionableSummary(sanitizedChunks);
+    final answerText = extracted.isNotEmpty
+        ? 'Offline evidence was retrieved, but a grounded local answer '
+          'could not be generated safely.\n\n'
+          'Key offline guidance:\n'
+          '$extracted'
+        : 'Offline evidence was retrieved, but a grounded local answer '
+          'could not be generated safely.';
+
     return RagResponse(
       answerMode: RagAnswerMode.safeFallback,
-      answer:
-          'Offline evidence was retrieved, but a grounded local answer '
-          'could not be generated safely.',
+      answer: answerText,
       context: '',
       sources: sources,
       fallbackUsed: true,
     );
+  }
+
+  String _extractActionableSummary(List<RagRetrievalResult> chunks) {
+    final bulletPoints = <String>[];
+    final seen = <String>{};
+
+    for (final chunk in chunks) {
+      final sentences = chunk.content.split(RegExp(r'(?<=[.!?])\s+'));
+      for (final rawSentence in sentences) {
+        final sentence = rawSentence.replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (sentence.length < 25 || sentence.length > 220) continue;
+        final lower = sentence.toLowerCase();
+
+        final isActionable = lower.contains('do not') ||
+            lower.contains('avoid') ||
+            lower.contains('keep still') ||
+            lower.contains('stay put') ||
+            lower.contains('retrace') ||
+            lower.contains('hug-a-tree') ||
+            lower.contains('rest') ||
+            lower.contains('ice') ||
+            lower.contains('compression') ||
+            lower.contains('elevate') ||
+            lower.contains('splint') ||
+            lower.contains('immobil') ||
+            lower.contains('wash') ||
+            lower.contains('clean') ||
+            lower.contains('hospital') ||
+            lower.contains('seek help') ||
+            lower.contains('medical') ||
+            lower.contains('shelter') ||
+            lower.contains('signal') ||
+            lower.contains('whistle') ||
+            lower.contains('step') ||
+            lower.contains('first aid') ||
+            lower.contains('treat') ||
+            lower.contains('paracetamol');
+
+        if (isActionable) {
+          final simplified = lower.replaceAll(RegExp(r'[^a-z0-9]'), '');
+          if (seen.add(simplified)) {
+            final cleanedSentence = sentence.replaceFirst(RegExp(r'^\d+[\.\)]\s*'), '');
+            bulletPoints.add('• $cleanedSentence');
+            if (bulletPoints.length >= 4) break;
+          }
+        }
+      }
+      if (bulletPoints.length >= 4) break;
+    }
+
+    return bulletPoints.join('\n');
   }
 
   bool verifySriLanka1990Evidence(List<RagRetrievalResult> evidence) {

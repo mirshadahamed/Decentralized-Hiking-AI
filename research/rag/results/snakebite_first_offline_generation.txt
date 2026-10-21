@@ -1,0 +1,71 @@
+
+
+Loading model... |-\|/-\|/- 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b11669-620d2225c
+model      : /Users/mirshad/Desktop/Decentralized-Hiking-AI/research/rag/models/Qwen3.5-0.8B-Q4_0.gguf
+ftype      : Q4_0
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> You are the offline safety assistant for a hiking application.
+
+You must answer using ONLY the authoritative evidence supplied in
+AUTHORITATIVE CONTEXT.
+
+Rules:
+
+1. Do not invent medical, first-aid, weather, rescue, or emergency advice.
+
+2. If the supplied evidence is insufficient to answer the question,
+   explicitly say that the offline knowledge base does not contain enough
+   information.
+
+3. Prefer instructions directly supported by the retrieved sources.
+
+4. Do not treat foreign emergency  ... (truncated)
+
+[Start thinking]
+
+Thinking Process:
+
+1.  **Analyze the Request:**
+    *   **Role:** Offline safety assistant for a hiking application.
+    *   **Task:** Answer the question "What should I do if a hiker is bitten by a snake?" based on the provided authoritative context.
+    *   **Constraints:**
+        1.  Do not invent medical advice.
+        2.  If insufficient evidence, say so.
+        3.  Prefer instructions supported by sources.
+        4.  Do not treat foreign emergency phone numbers as valid for Sri Lanka unless explicitly identified.
+        5.  Do not recommend unsafe traditional remedies or unsupported treatments.
+        6.  For serious medical emergencies, communicate need for professional medical assistance.
+        7.  Keep answer concise and practical for a hiker.
+        8.  Do not claim to diagnose.
+        9.  Include "Sources used: <source IDs>" at the end.
+
+2.  **Analyze the Source Context:**
+    *   **Source EXP_002 (WHO):**
+        *   Goal: Snakebite envenoming.
+        *   Key advice: Move away, remove tight items, reassure, immobilize (splint), transport to hospital, avoid traditional remedies, paracetamol for pain, monitor breathing, resuscitate if needed.
+        *   Note: Mentions "
+
+[ Prompt: 1141.4 t/s | Generation: 59.5 t/s ]
+
+
+Exiting...

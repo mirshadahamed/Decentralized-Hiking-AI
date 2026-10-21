@@ -110,6 +110,47 @@ void main() {
       await database.close();
     },
   );
+
+  test('retrieves evidence for reported typed and quick questions', () async {
+    final database = OfflineKnowledgeDatabase();
+    const cases = <({String question, String category})>[
+      (
+        question:
+            'What should I do if someone is bitten by a snake while hiking?',
+        category: 'snakebite',
+      ),
+      (question: 'a snake bite me. what should i do', category: 'snakebite'),
+      (
+        question: 'What should I do if I become lost while hiking?',
+        category: 'lost_navigation',
+      ),
+      (
+        question: 'Bro, my leg got twisted while hiking.',
+        category: 'fracture_sprain',
+      ),
+      (
+        question: 'What should I do if someone shows signs of hypothermia while hiking?',
+        category: 'hypothermia',
+      ),
+      (
+        question: 'What should I do if someone has a severe allergic reaction while hiking?',
+        category: 'allergic_reaction',
+      ),
+    ];
+    for (final example in cases) {
+      final results = await database.retrieve(
+        question: example.question,
+        category: example.category,
+      );
+      expect(results, isNotEmpty, reason: example.question);
+      expect(
+        results.every((result) => result.categories.contains(example.category)),
+        isTrue,
+        reason: example.question,
+      );
+    }
+    await database.close();
+  });
   test('bounded context recovers allergic reaction continuation', () async {
     final database = OfflineKnowledgeDatabase();
 
@@ -154,6 +195,50 @@ void main() {
         isTrue,
       );
     }
+
+    await database.close();
+  });
+
+  test('lost hiker question retrieves Outdoor Emergency Plan guidance', () async {
+    final database = OfflineKnowledgeDatabase();
+    final results = await database.retrieve(
+      question: "I'm lost. What should I do?",
+      category: 'lost_navigation',
+      limit: 4,
+    );
+
+    expect(results, isNotEmpty);
+    expect(results.any((r) => r.sourceId == 'SRC_009'), isTrue);
+    final src009Chunks = results.where((r) => r.sourceId == 'SRC_009');
+    expect(
+      src009Chunks.any((r) =>
+          r.content.toLowerCase().contains('stay put') ||
+          r.content.toLowerCase().contains('retrace') ||
+          r.content.toLowerCase().contains('hug-a-tree')),
+      isTrue,
+    );
+
+    await database.close();
+  });
+
+  test('snakebite question retrieves actionable first-aid guidance', () async {
+    final database = OfflineKnowledgeDatabase();
+    final results = await database.retrieve(
+      question: 'a snake bite me. what should i do',
+      category: 'snakebite',
+      limit: 4,
+    );
+
+    expect(results, isNotEmpty);
+    expect(
+      results.any((r) =>
+          r.content.toLowerCase().contains('keep still') ||
+          r.content.toLowerCase().contains('immobilis') ||
+          r.content.toLowerCase().contains('soap and water') ||
+          r.content.toLowerCase().contains('hospital') ||
+          r.content.toLowerCase().contains('do not')),
+      isTrue,
+    );
 
     await database.close();
   });

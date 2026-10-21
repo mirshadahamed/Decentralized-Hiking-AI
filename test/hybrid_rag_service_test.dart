@@ -24,6 +24,7 @@ class _FakeLocalLlmGenerationService extends LocalLlmGenerationService {
   Future<LocalLlmGenerationResult> generateGroundedAnswer({
     required String question,
     required String context,
+    Duration timeout = const Duration(seconds: 35),
   }) async {
     callCount += 1;
     receivedQuestion = question;

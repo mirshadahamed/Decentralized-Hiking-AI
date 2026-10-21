@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:llama_flutter_android/llama_flutter_android.dart';
@@ -39,6 +40,7 @@ class LocalLlmGenerationService {
   // so the margin deliberately leaves capacity beyond requested output tokens.
   static const int _safetyMarginTokens = 192;
   static const int _charactersPerEstimatedToken = 3;
+  static const int _defaultMaxEvidenceCharacters = 750;
 
   final String modelPath;
   final int threads;
@@ -56,7 +58,7 @@ class LocalLlmGenerationService {
     required this.modelPath,
     this.threads = 4,
     this.contextSize = 1024,
-    this.maxTokens = 128,
+    this.maxTokens = 72,
   }) : _testingInitialized = false,
        _testingGenerationRunner = null;
 
@@ -64,7 +66,7 @@ class LocalLlmGenerationService {
   LocalLlmGenerationService.forTesting({
     required LocalLlmGenerationRunner generationRunner,
     this.contextSize = 1024,
-    this.maxTokens = 128,
+    this.maxTokens = 72,
     this.threads = 4,
   }) : modelPath = 'test-only.gguf',
        _testingInitialized = true,
@@ -131,6 +133,7 @@ class LocalLlmGenerationService {
   Future<LocalLlmGenerationResult> generateGroundedAnswer({
     required String question,
     required String context,
+    Duration timeout = const Duration(seconds: 35),
   }) async {
     final validationError = validateGenerationInput(
       question: question,
@@ -148,6 +151,15 @@ class LocalLlmGenerationService {
     final output = StringBuffer();
 
     try {
+      // Clear the KV cache from any previous generation so the new prompt
+      // starts with a fresh context window.  Without this the leftover tokens
+      // from the first question consume most of the context budget and the
+      // native llama.cpp layer crashes (SIGABRT) when it tries to shift the
+      // full KV cache during the second generation.
+      if (_controller != null) {
+        await _controller!.clearContext();
+      }
+
       final preparedPrompt = prepareGroundedPrompt(
         question: question,
         context: context,
@@ -171,20 +183,58 @@ class LocalLlmGenerationService {
           ),
         );
       } else {
-        await for (final token in _controller!.generate(
+        final stream = _controller!.generate(
           prompt: preparedPrompt.prompt!,
           maxTokens: maxTokens,
           temperature: 0.2,
           topP: 0.9,
           topK: 40,
-        )) {
-          output.write(token);
+          repeatPenalty: 1.15,
+          penalizeNewline: false,
+        );
+
+        try {
+          final consumeTokens = () async {
+            await for (final token in stream) {
+              output.write(token);
+              final current = output.toString();
+              if (current.contains('<|im_end|>') ||
+                  current.contains('<|endoftext|>') ||
+                  current.contains('\nQUESTION:') ||
+                  current.contains('\nOFFLINE EVIDENCE:')) {
+                break;
+              }
+
+              // Repetition loop detector: stop if the model repeats any line
+              final lines = current
+                  .split('\n')
+                  .map((l) => l.trim())
+                  .where((l) => l.length > 15)
+                  .toList();
+              if (lines.length >= 2 && lines.length != lines.toSet().length) {
+                break;
+              }
+            }
+          }();
+          await consumeTokens.timeout(timeout);
+        } on TimeoutException {
+          // Timeout reached on resource-constrained hardware
+        } finally {
+          try {
+            await _controller?.stop();
+          } catch (_) {}
         }
       }
       stopwatch.stop();
 
-      final answer = sanitizeGeneratedOutput(output.toString());
-      final qualityError = validateGeneratedAnswer(answer);
+      final answer = sanitizeGeneratedOutput(
+        output.toString(),
+        question: question,
+      );
+      final qualityError = validateGeneratedAnswer(
+        answer,
+        question: question,
+      );
       if (qualityError != null) {
         return LocalLlmGenerationResult.failure(
           error: qualityError,
@@ -243,7 +293,7 @@ class LocalLlmGenerationService {
 
   /// Rejects incomplete local-model output rather than presenting a fragment
   /// as grounded hiking guidance. This is a format guard, not medical logic.
-  static String? validateGeneratedAnswer(String answer) {
+  static String? validateGeneratedAnswer(String answer, {String? question}) {
     final normalized = answer.trim();
     if (normalized.length < 24 || normalized.split(RegExp(r'\s+')).length < 5) {
       return 'Generation produced no usable answer from offline evidence.';
@@ -258,6 +308,34 @@ class LocalLlmGenerationService {
         ).hasMatch(normalized)) {
       return 'Generation produced an incomplete answer from offline evidence.';
     }
+
+    // Check if the output was cut off mid-sentence (ends with dangling conjunction/preposition/auxiliary)
+    if (RegExp(
+      r'\b(what\s+should|what\s+to|what\s+can|should|could|would|and|or|because|while|with|from|into|onto|that|which|when|where|if|to|you\s+ma|such\s+as)$',
+      caseSensitive: false,
+    ).hasMatch(normalized)) {
+      return 'Generation produced a truncated sentence fragment.';
+    }
+
+    // Reject answers that merely echo the question without providing answers
+    if (question != null && question.trim().isNotEmpty) {
+      final qWords = question
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9\s]'), '')
+          .split(RegExp(r'\s+'))
+          .where((w) => w.length > 2)
+          .toSet();
+      final aWords = normalized
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9\s]'), '')
+          .split(RegExp(r'\s+'))
+          .where((w) => w.length > 2)
+          .toSet();
+      if (aWords.isNotEmpty && qWords.containsAll(aWords)) {
+        return 'Generation merely echoed the question without guidance.';
+      }
+    }
+
     return null;
   }
 
@@ -272,7 +350,8 @@ knowledge that is not present in the evidence. If the evidence is insufficient,
 say that the offline evidence is insufficient. Do not introduce emergency phone
 numbers unless they appear in the evidence. Keep the answer concise and give
 practical hiking-safety guidance. Do not output reasoning, analysis,
-chain-of-thought, or <think> content.
+chain-of-thought, or <think> content. Do not echo or repeat the question.
+Provide direct, actionable safety instructions immediately.
 
 OFFLINE EVIDENCE:
 $context
@@ -290,6 +369,7 @@ FINAL ANSWER:''';
     required String context,
     required int contextSize,
     required int maxTokens,
+    int? maxEvidenceCharacters = _defaultMaxEvidenceCharacters,
   }) {
     final inputTokenBudget = contextSize - maxTokens - _safetyMarginTokens;
     final normalizedQuestion = question.trim();
@@ -322,8 +402,12 @@ FINAL ANSWER:''';
       );
     }
 
-    final remainingEvidenceCharacters =
+    final availableBudgetCharacters =
         (inputTokenBudget - fixedPromptTokens) * _charactersPerEstimatedToken;
+    final remainingEvidenceCharacters = maxEvidenceCharacters != null &&
+            maxEvidenceCharacters < availableBudgetCharacters
+        ? maxEvidenceCharacters
+        : availableBudgetCharacters;
     var evidence = _truncateEvidenceAtWordBoundary(
       originalEvidence,
       remainingEvidenceCharacters,
@@ -386,7 +470,7 @@ FINAL ANSWER:''';
 
   /// Removes model reasoning blocks. An unterminated opening tag discards the
   /// remainder to avoid exposing reasoning text to the application.
-  static String sanitizeGeneratedOutput(String rawOutput) {
+  static String sanitizeGeneratedOutput(String rawOutput, {String? question}) {
     var cleaned = rawOutput.replaceAll(
       RegExp(
         r'<think\b[^>]*>.*?</think\s*>',
@@ -419,6 +503,38 @@ FINAL ANSWER:''';
       return '';
     }
 
-    return cleaned.replaceAll(RegExp(r'\s+'), ' ').trim();
+    // Strip chat/stop tokens if any leaked
+    cleaned = cleaned.replaceAll(RegExp(r'<\|[^>]+\|>'), '');
+
+    // Strip question echo if model repeated the question at the start
+    if (question != null && question.trim().isNotEmpty) {
+      final qTrimmed = question.trim().toLowerCase();
+      final qClean = qTrimmed.replaceAll(RegExp(r'[^a-z0-9\s]'), '').trim();
+      final currentLower = cleaned.toLowerCase();
+      final currentClean = currentLower.replaceAll(RegExp(r'[^a-z0-9\s]'), '').trim();
+      if (currentClean.startsWith(qClean) && currentClean.length > qClean.length) {
+        final wordsInQ = qTrimmed.split(RegExp(r'\s+')).length;
+        final wordsInAns = cleaned.split(RegExp(r'\s+'));
+        if (wordsInAns.length > wordsInQ) {
+          cleaned = wordsInAns.skip(wordsInQ).join(' ');
+        }
+      }
+    }
+
+    // If generation was cut off mid-sentence at maxTokens, trim back to the
+    // last complete sentence terminating in punctuation (. ! ?).
+    final normalized = cleaned.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final lastSentenceEnd = normalized.lastIndexOf(RegExp(r'[.!?]'));
+    if (lastSentenceEnd != -1 && lastSentenceEnd >= 24) {
+      final trailing = normalized.substring(lastSentenceEnd + 1).trim();
+      if (trailing.isNotEmpty &&
+          !trailing.endsWith('.') &&
+          !trailing.endsWith('!') &&
+          !trailing.endsWith('?')) {
+        return normalized.substring(0, lastSentenceEnd + 1).trim();
+      }
+    }
+
+    return normalized;
   }
 }
