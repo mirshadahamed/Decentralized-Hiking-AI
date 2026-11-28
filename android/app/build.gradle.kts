@@ -16,7 +16,7 @@ android {
 
     defaultConfig {
         applicationId = "com.mirshadahamed.decentralized_hiking_ai"
-        minSdk = flutter.minSdkVersion
+        minSdk = 26
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
