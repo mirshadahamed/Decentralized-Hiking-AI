@@ -79,6 +79,26 @@ def test_gate_flow_and_live_lights(client):
     assert {s["light"] for s in live["segments"]} <= {"green", "amber", "red"}
 
 
+def test_safe_limit_and_trail_conditions(client):
+    from datetime import date, timedelta
+    day = (date.fromisoformat(client.get("/status").json()["today"]) + timedelta(days=10)).isoformat()
+    cap = client.get(f"/capacity/{day}").json()
+    assert {"weather_basis", "ground", "trails", "total_safe_limit"} <= set(cap)
+    main = next(t for t in cap["trails"] if t["trail"] == "main")
+    assert main["safe_limit"] >= 0 and {f["key"] for f in main["factors"]} >= {"precipitation", "wet_ground", "condition"}
+    assert client.get("/capacity/2030-01-01").status_code == 400
+    body = {"trail": "main", "day_from": day, "day_to": day, "level": "closed", "note": "landslide"}
+    assert client.post("/admin/conditions", json=body).status_code == 401                       # login needed
+    assert client.post("/admin/conditions", json=body, headers=token(client, "ranger1")).status_code == 403
+    assert client.post("/admin/conditions", json=body, headers=token(client, "officer1")).status_code == 200
+    after = next(t for t in client.get(f"/capacity/{day}").json()["trails"] if t["trail"] == "main")
+    assert after["safe_limit"] == 0 and after["condition"]["level"] == "closed"
+    assert client.get(f"/conditions/{day}").json()["trails"]["main"]["note"] == "landslide"
+    assert all(s["closed"] for s in client.get(f"/slots/{day}").json()["slots"] if s["trail"] == "main")
+    bad = body | {"level": "flooded"}
+    assert client.post("/admin/conditions", json=bad, headers=token(client, "officer1")).status_code == 422
+
+
 def test_lockout_after_five_failures(client):
     for _ in range(5):
         assert client.post("/auth/login", json={"username": "ranger1", "password": "wrong-password"}).status_code == 401
@@ -92,3 +112,33 @@ def test_passwords_are_not_stored_in_plain_text(tmp_path):
     auth.create_user("ranger9", PW, "ranger", db)
     raw = sqlite3.connect(db).execute("SELECT * FROM users").fetchone()
     assert PW.encode() not in b"".join(x if isinstance(x, bytes) else str(x).encode() for x in raw)
+
+
+def test_sos_reaches_the_rangers(client):
+    body = {"client_id": "phone-abc-123", "kind": "injury", "people": 2, "trail": "main", "at": "2026-11-24T10:00:00"}
+    r = client.post("/sos", json=body)
+    assert r.status_code == 201 and r.json()["status"] == "open"
+    assert client.get("/sos/2026-11-24").status_code == 401                         # visitors cannot list calls
+    ranger = token(client, "ranger1")
+    calls = client.get("/sos/2026-11-24", headers=ranger).json()
+    assert calls["open"] == 1
+    cid = calls["calls"][0]["id"]
+    assert client.post(f"/sos/{cid}/status", json={"status": "seen"}, headers=ranger).status_code == 200
+    assert client.get("/sos/check/phone-abc-123").json()["status"] == "seen"
+    assert client.post("/sos", json=body | {"kind": "bored"}).status_code == 422
+
+
+def test_sms_needs_the_gateway_key(client, monkeypatch):
+    monkeypatch.delenv("C4_SMS_KEY", raising=False)
+    assert client.post("/sms", json={"text": "HELP"}).status_code == 503
+    monkeypatch.setenv("C4_SMS_KEY", "k3y")
+    assert client.post("/sms", json={"text": "HELP"}, headers={"X-SMS-Key": "nope"}).status_code == 401
+    r = client.post("/sms", json={"text": "HELP"}, headers={"X-SMS-Key": "k3y"})
+    assert r.status_code == 200 and "START" in r.json()["reply"]
+
+
+def test_notices_are_public(client):
+    today = client.get("/status").json()["today"]
+    r = client.get(f"/notices/{today}")
+    assert r.status_code == 200 and isinstance(r.json(), list)
+    assert client.get("/notices/2020-01-01").status_code == 400
