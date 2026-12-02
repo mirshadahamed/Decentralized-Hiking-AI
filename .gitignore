@@ -61,6 +61,7 @@ app.*.map.json
 # ============================================================
 # Android build artifacts
 # ============================================================
+/android/build/
 /android/app/debug
 /android/app/profile
 /android/app/release
@@ -146,3 +147,5 @@ research/component_4/results/*_quick/
 *.tmp
 *.temp
 *~
+# Local offline RAG language models
+research/rag/models/*.gguf
